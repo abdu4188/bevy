@@ -357,7 +357,7 @@ pub fn camera_system(
     windows: Query<(Entity, &Window)>,
     images: Res<Assets<Image>>,
     manual_texture_views: Res<ManualTextureViews>,
-    mut cameras: Query<(&mut Camera, &RenderTarget, &mut Projection)>,
+    mut cameras: Query<(Entity, &mut Camera, &RenderTarget, &mut Projection)>,
 ) -> Result<(), BevyError> {
     let primary_window = primary_window.iter().next();
 
@@ -378,7 +378,7 @@ pub fn camera_system(
         })
         .collect();
 
-    for (mut camera, render_target, mut camera_projection) in &mut cameras {
+    for (entity, mut camera, render_target, mut camera_projection) in &mut cameras {
         let mut viewport_size = camera
             .viewport
             .as_ref()
@@ -422,14 +422,26 @@ pub fn camera_system(
                 viewport.clamp_to_size(new_computed_target_info.physical_size);
             }
             camera.computed.target_info = Some(new_computed_target_info);
-            if let Some(size) = camera.logical_viewport_size()
-                && size.x != 0.0
-                && size.y != 0.0
-            {
-                camera_projection.update(size.x, size.y);
-                camera.computed.clip_from_view = match &camera.sub_camera_view {
-                    Some(sub_view) => camera_projection.get_clip_from_view_for_sub(sub_view),
-                    None => camera_projection.get_clip_from_view(),
+            if let Some(size) = camera.logical_viewport_size() {
+                // The logical viewport size is derived by dividing the physical size by the
+                // scale factor. A scale factor override of `0.0` (which can be set through editor
+                // tooling) therefore yields an infinite size, and an in-progress resize can yield
+                // a zero size. Both would otherwise reach `CameraProjection::update` and panic
+                // (e.g. `PerspectiveProjection` builds an `AspectRatio` from these values). Skip
+                // the update for any non-finite or non-positive dimension and keep the previous
+                // projection until valid dimensions are reported again. See #24273.
+                if size.x.is_finite() && size.y.is_finite() && size.x > 0.0 && size.y > 0.0 {
+                    camera_projection.update(size.x, size.y);
+                    camera.computed.clip_from_view = match &camera.sub_camera_view {
+                        Some(sub_view) => camera_projection.get_clip_from_view_for_sub(sub_view),
+                        None => camera_projection.get_clip_from_view(),
+                    }
+                } else {
+                    warn_once!(
+                        "Camera on entity {entity} has an invalid logical viewport size {size:?}; \
+                        skipping projection update. This is often caused by a `Window` scale factor \
+                        override of `0.0`."
+                    );
                 }
             }
         }
