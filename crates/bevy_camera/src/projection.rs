@@ -386,9 +386,13 @@ impl CameraProjection for PerspectiveProjection {
     }
 
     fn update(&mut self, width: f32, height: f32) {
-        self.aspect_ratio = AspectRatio::try_new(width, height)
-            .expect("Failed to update PerspectiveProjection: width and height must be positive, non-zero values")
-            .ratio();
+        // A render area with zero, infinite, or NaN dimensions can legitimately occur while a
+        // window is being resized or when a scale factor override of `0.0` is set (see #24273).
+        // Rather than panicking on a transient invalid value, keep the last known good aspect
+        // ratio so the camera recovers automatically once valid dimensions are reported again.
+        if let Ok(aspect_ratio) = AspectRatio::try_new(width, height) {
+            self.aspect_ratio = aspect_ratio.ratio();
+        }
     }
 
     fn far(&self) -> f32 {
