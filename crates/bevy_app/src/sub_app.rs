@@ -1,7 +1,9 @@
-use crate::{App, AppLabel, InternedAppLabel, Plugin, Plugins, PluginsState};
+use crate::{App, AppLabel, First, InternedAppLabel, Plugin, Plugins, PluginsState};
 use alloc::{boxed::Box, string::String, vec::Vec};
 use bevy_ecs::{
-    message::MessageRegistry,
+    message::{
+        message_update_condition, message_update_system, MessageRegistry, MessageUpdateSystems,
+    },
     observer::IntoObserver,
     prelude::*,
     schedule::{
@@ -78,6 +80,8 @@ pub struct SubApp {
     /// A function that gives mutable access to two app worlds. This is primarily
     /// intended for copying data from the main world to secondary worlds.
     extract: Option<ExtractFn>,
+    /// Whether [`message_update_system`] has already been scheduled in [`First`].
+    message_update_system_added: bool,
 }
 
 impl Debug for SubApp {
@@ -98,6 +102,7 @@ impl Default for SubApp {
             plugins_state: PluginsState::Adding,
             update_schedule: None,
             extract: None,
+            message_update_system_added: false,
         }
     }
 }
@@ -387,6 +392,18 @@ impl SubApp {
             MessageRegistry::register_message::<T>(self.world_mut());
         }
 
+        // schedule message_update_system in `First` so the `Messages` buffer rotates,
+        // matching what App::default does for the main world
+        if !self.message_update_system_added {
+            let mut schedules = self.world.resource_mut::<Schedules>();
+            schedules.get_mut(First).unwrap().add_systems(
+                message_update_system
+                    .in_set(MessageUpdateSystems)
+                    .run_if(message_update_condition),
+            );
+            self.message_update_system_added = true;
+        }
+
         self
     }
 
@@ -597,5 +614,47 @@ impl SubApps {
             sub_app.extract(&mut self.main.world);
             sub_app.update();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{First, SubApp};
+    use bevy_ecs::message::Messages;
+    use bevy_ecs::prelude::Message;
+    use bevy_ecs::schedule::{Schedule, ScheduleLabel, Schedules};
+
+    #[derive(Message, Clone, Copy)]
+    struct TestMsg;
+
+    #[test]
+    fn test_1() {
+        let mut sub_app = SubApp::new();
+
+        // Wire the sub-app to actually run `First` each update.
+        sub_app.update_schedule = Some(First.intern());
+        sub_app
+            .world_mut()
+            .resource_mut::<Schedules>()
+            .insert(Schedule::new(First));
+
+        sub_app.add_message::<TestMsg>();
+
+        {
+            let mut msgs = sub_app.world_mut().resource_mut::<Messages<TestMsg>>();
+            msgs.write(TestMsg);
+            msgs.write(TestMsg);
+        }
+        assert_eq!(sub_app.world().resource::<Messages<TestMsg>>().len(), 2);
+
+        sub_app.update();
+        sub_app.update();
+
+        assert_eq!(
+            sub_app.world().resource::<Messages<TestMsg>>().len(),
+            0,
+            "messages should expire after two sub-app updates if \
+             message_update_system was scheduled by add_message"
+        );
     }
 }
